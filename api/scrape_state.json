@@ -1,8 +1,3 @@
 {
-  "sources": {
-    "VISA": {
-      "consecutive_blocks": 1,
-      "next_retry_at": "2026-12-07T19:33:37.102609Z"
-    }
-  }
+  "sources": {}
 }
