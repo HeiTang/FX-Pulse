@@ -28,13 +28,14 @@ from .retry import (
 logger = logging.getLogger(__name__)
 
 # Rotate across engines/versions — CF bot detection is fingerprint-aware.
-# Only targets confirmed available in curl_cffi >= 0.7; chrome133 removed (unsupported).
+# From CI runners, VISA blocked chrome124 (0/4) and firefox135 (0/7) in every run between
+# 2026-12-04 and 12-23, and safari17_0 since 12-21. The unversioned aliases follow curl_cffi's
+# newest fingerprints, so upgrading the package refreshes them.
 _IMPERSONATE_TARGETS = [
     "chrome136",
     "safari18_0",
-    "firefox135",
-    "safari17_0",
-    "chrome124",
+    "chrome",
+    "safari",
 ]
 
 
@@ -82,11 +83,22 @@ class BaseScraper(ABC):
 
     def __init__(self) -> None:
         self._session: cf_requests.Session | None = None
+        self._targets = random.sample(_IMPERSONATE_TARGETS, k=len(_IMPERSONATE_TARGETS))
+
+    def _next_target(self) -> bool:
+        """Drop the blocked fingerprint; False when no other one is left."""
+        if len(self._targets) == 1:
+            return False
+        self._targets.pop(0)
+        if self._session is not None:
+            self._session.close()
+        self._session = None
+        return True
 
     @property
     def session(self) -> cf_requests.Session:
         if self._session is None:
-            target = random.choice(_IMPERSONATE_TARGETS)
+            target = self._targets[0]
             logger.debug("[%s] impersonate=%s", self.source_name, target)
             self._session = cf_requests.Session(impersonate=target)
             self._session.headers.update(
@@ -164,8 +176,14 @@ class BaseScraper(ABC):
                 )
                 return result
 
-            except (CloudflareBlockedError, PermanentHTTPError, ValueError, KeyError, TypeError):
-                raise  # Blocks, client errors and invalid payloads need a later run or a fix.
+            except CloudflareBlockedError as exc:
+                # Honour Retry-After; otherwise try other fingerprints before cooling down.
+                if exc.retry_after_seconds or attempt == max_retries - 1 or not self._next_target():
+                    raise
+                logger.warning("[%s] %s — switching fingerprint", self.source_name, exc)
+                time.sleep(random.uniform(settings.scraper_delay_min, settings.scraper_delay_max))
+            except (PermanentHTTPError, ValueError, KeyError, TypeError):
+                raise  # Client errors and invalid payloads need a later run or a fix.
             except Exception as exc:
                 if attempt == max_retries - 1:
                     if resp is not None and resp.status_code == 429:
@@ -195,7 +213,7 @@ class BaseScraper(ABC):
                     exc,
                     sleep,
                 )
-                # Reset session so next attempt picks a fresh impersonate target
+                # Fresh connection; only a block switches the fingerprint
                 if self._session is not None:
                     self._session.close()
                 self._session = None

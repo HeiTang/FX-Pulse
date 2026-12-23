@@ -139,18 +139,62 @@ def test_permanent_http_errors_do_not_retry(kind, status):
     assert session.get.call_count == 1
 
 
-@pytest.mark.parametrize("kind", [VisaScraper, JcbScraper])
-def test_cloudflare_challenge_stops_immediately(kind):
-    scraper = kind()
+def test_jcb_cloudflare_challenge_stops_immediately():
+    scraper = JcbScraper()
     session = MagicMock()
     session.get.return_value = response(403, {"cf-mitigated": "challenge"})
     scraper._session = session
     with pytest.raises(CloudflareBlockedError):
-        if kind is VisaScraper:
-            scraper.fetch_one("USD", "10/03/2026")
-        else:
-            scraper._fetch_raw_rates(DAY)
+        scraper._fetch_raw_rates(DAY)
     assert session.get.call_count == 1
+
+
+def _fetch_visa(responses, currencies=("USD",)):
+    """Return (rates or None if blocked, fingerprints used, request count)."""
+    scraper = VisaScraper()
+    session = MagicMock()
+    session.get.side_effect = responses
+    with (
+        patch("fx_pulse.scraper.base.cf_requests.Session", return_value=session) as factory,
+        patch.object(scraper, "_parse_response", return_value=USD),
+        patch("fx_pulse.scraper.base.time.sleep"),
+    ):
+        try:
+            rates = [scraper.fetch_one(c, "10/03/2026") for c in currencies]
+        except CloudflareBlockedError:
+            rates = None
+    used = [call.kwargs["impersonate"] for call in factory.call_args_list]
+    return rates, used, session.get.call_count
+
+
+def test_visa_block_switches_fingerprint_and_keeps_the_working_one():
+    blocked = response(403, {"cf-mitigated": "challenge"})
+    rates, used, requests = _fetch_visa(
+        [blocked, response(200), response(200)], currencies=("USD", "JPY")
+    )
+    assert rates == [USD, USD]
+    assert len(used) == len(set(used)) == 2
+    assert requests == 3
+
+
+def test_visa_block_is_raised_once_attempts_run_out():
+    blocked = response(403, {"cf-mitigated": "challenge"})
+    rates, used, requests = _fetch_visa([blocked] * settings.scraper_max_retries)
+    assert rates is None
+    assert len(set(used)) == requests == settings.scraper_max_retries
+
+
+def test_visa_block_is_raised_when_no_fingerprint_is_left():
+    blocked = response(403, {"cf-mitigated": "challenge"})
+    with patch("fx_pulse.scraper.base._IMPERSONATE_TARGETS", ["chrome"]):
+        assert _fetch_visa([blocked]) == (None, ["chrome"], 1)
+
+
+def test_visa_block_with_retry_after_does_not_switch_fingerprint():
+    blocked = response(403, {"cf-mitigated": "challenge", "retry-after": "60"})
+    rates, _, requests = _fetch_visa([blocked])
+    assert rates is None
+    assert requests == 1
 
 
 @pytest.mark.parametrize("status", [429, 503])
